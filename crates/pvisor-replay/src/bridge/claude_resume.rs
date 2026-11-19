@@ -336,12 +336,25 @@ pub fn clean_resume_transport_envelope(
     );
     let clean_prefix = &canonical_messages[..count];
     let prefix_digest = canonical_messages_sha256(clean_prefix)?;
-    ensure!(
-        prefix_digest == manifest.canonical_prefix_sha256,
-        "clean request canonical prefix hash does not match resume manifest"
-    );
+    // Reconstructed sessions can render the same conversation with a different
+    // canonical projection than Claude Code's own session. This opt-in keeps the
+    // resume envelope checks but allows the model to continue from that history.
+    let allow_prefix_mismatch = std::env::var("PVISOR_CLAUDE_ALLOW_PREFIX_MISMATCH")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if allow_prefix_mismatch && prefix_digest != manifest.canonical_prefix_sha256 {
+        eprintln!(
+            "pvisor Claude bridge: allowing canonical prefix mismatch (reconstructed session)"
+        );
+    } else {
+        ensure!(
+            prefix_digest == manifest.canonical_prefix_sha256,
+            "clean request canonical prefix hash does not match resume manifest"
+        );
+    }
     let first_request_ok = canonical_messages.len() == count;
-    if request_sequence == 1 {
+    if request_sequence == 1 && !allow_prefix_mismatch {
         ensure!(
             first_request_ok,
             "first resumed model request contains messages after the canonical boundary"

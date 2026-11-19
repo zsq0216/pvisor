@@ -26,7 +26,12 @@ pub(crate) fn resolve_launch_spec(
             "agent entrypoint and agent runtime are mutually exclusive",
         ));
     }
-    if request.mode == ReplayMode::PrepareOnly {
+    // Replay-only executes the recorded prefix and stops before the next model
+    // request, so it never launches an Agent and needs no launch spec.
+    if matches!(
+        request.mode,
+        ReplayMode::PrepareOnly | ReplayMode::ReplayOnly
+    ) {
         return Ok(None);
     }
     let (entrypoint, source, runtime_root, declared_version) =

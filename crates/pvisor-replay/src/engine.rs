@@ -530,7 +530,10 @@ fn agent_result(request: &PlaybackRequest, launch: Option<&LaunchSpec>) -> Agent
         entrypoint: launch.map(|launch| launch.entrypoint.clone()),
         launch_source: launch
             .map(|launch| launch.source.clone())
-            .unwrap_or_else(|| "prepare_only".into()),
+            .unwrap_or_else(|| match request.mode {
+                ReplayMode::ReplayOnly => "replay_only".into(),
+                _ => "prepare_only".into(),
+            }),
         disallowed_tools: request.disallowed_tools.clone(),
     }
 }

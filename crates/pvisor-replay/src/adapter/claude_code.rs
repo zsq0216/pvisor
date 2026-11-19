@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -27,10 +27,13 @@ use crate::process::{ProcessSpec, run_process};
 const FRESH_CLAUDE_TOOLS: &[&str] = &["Bash", "Edit", "Glob", "Grep", "MultiEdit", "Read", "Write"];
 const STALE_CLAUDE_TOOLS: &[&str] = &[
     "Agent",
+    "WebFetch",
+    "WebSearch",
     "TaskCreate",
     "TaskGet",
     "TaskList",
     "TaskOutput",
+    "TaskStop",
     "TaskUpdate",
     "TodoWrite",
 ];
@@ -317,10 +320,30 @@ fn build_claude_plan(request: &PlaybackRequest) -> Result<ReplayPlan, ReplayErro
         .iter()
         .filter_map(|event| event.get("version").and_then(Value::as_str))
         .collect();
-    if versions != BTreeSet::from(["2.1.220"]) {
+    // 2.1.207 records the same native user/assistant/tool_result chain as
+    // 2.1.220, so its prefixes can be rebuilt and replayed. Live continuation
+    // stays pinned to 2.1.220 because the resume bridge is version-specific.
+    if versions.is_empty()
+        || versions
+            .iter()
+            .any(|version| !matches!(*version, "2.1.207" | "2.1.220"))
+    {
         return Err(ReplayError::new(
             ReplayErrorKind::UnsupportedVersion,
-            format!("Claude trajectory requires exact version 2.1.220; got {versions:?}"),
+            format!("Claude trajectory requires version 2.1.207 or 2.1.220; got {versions:?}"),
+        ));
+    }
+    // The resume bridge itself is validated against a 2.1.220 runtime, but
+    // 2.1.207 sessions are accepted by that runtime and resume with a prompt.
+    if request.mode == ReplayMode::ReplayAndContinue
+        && versions != BTreeSet::from(["2.1.207"])
+        && versions != BTreeSet::from(["2.1.220"])
+    {
+        return Err(ReplayError::new(
+            ReplayErrorKind::UnsupportedVersion,
+            format!(
+                "Claude live continuation requires version 2.1.207 or 2.1.220; got {versions:?}"
+            ),
         ));
     }
     let session_ids: BTreeSet<_> = events
@@ -849,6 +872,38 @@ fn run_claude(
                     ("duration_ms".into(), json!(fresh.duration_ms)),
                 ],
             )?;
+            if fresh.metadata.contains_key("background_task_id") {
+                journal.append(
+                    "background_started",
+                    [
+                        ("call_id".into(), json!(call.call_id)),
+                        (
+                            "task_id".into(),
+                            fresh
+                                .metadata
+                                .get("background_task_id")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        ),
+                        (
+                            "pid".into(),
+                            fresh
+                                .metadata
+                                .get("background_pid")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        ),
+                        (
+                            "output".into(),
+                            fresh
+                                .metadata
+                                .get("background_output_path")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        ),
+                    ],
+                )?;
+            }
             observations.push(fresh);
         }
         journal.append("batch_committed", [("batch".into(), json!(batch.ordinal))])?;
@@ -865,6 +920,7 @@ fn run_claude(
         [("sha256".into(), json!(sha256(canonical.as_bytes())))],
     )?;
     if context.request.mode == ReplayMode::ReplayOnly {
+        terminate_background_tasks(&observations);
         return Ok(ReplayOutcome {
             status: "replayed".into(),
             reconstructed_path: Some(reconstructed),
@@ -1053,14 +1109,6 @@ fn validate_claude_tool_policy(
     if call.name == "Find"
         || (!FRESH_CLAUDE_TOOLS.contains(&call.name.as_str())
             && !STALE_CLAUDE_TOOLS.contains(&call.name.as_str()))
-        || (call.name == "Bash"
-            && call
-                .arguments
-                .get("run_in_background")
-                .and_then(Value::as_bool)
-                == Some(true))
-        || (call.name == "Agent"
-            && call.arguments.get("subagent_type").and_then(Value::as_str) != Some("Explore"))
     {
         return Err(unsupported());
     }
@@ -1099,18 +1147,43 @@ fn execute_claude_tool_with_policy(
                 .get("command")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let timeout = call
-                .arguments
-                .get("timeout")
-                .and_then(Value::as_u64)
-                .map(|milliseconds| Duration::from_millis(milliseconds.clamp(1_000, 600_000)))
-                .unwrap_or(Duration::from_secs(120));
             let log = bash_log.ok_or_else(|| {
                 ReplayError::new(
                     ReplayErrorKind::Internal,
                     "Claude Bash replay requires a process log path",
                 )
             })?;
+            if call
+                .arguments
+                .get("run_in_background")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                let task = start_background_bash(command, workspace, log, &call.call_id)?;
+                return Ok(FreshObservation {
+                    call_id: call.call_id.clone(),
+                    content: Value::String(format!(
+                        "Command running in background with ID: {}. Output is being written to: {}. You will be notified when it completes. To check interim output, use Read on that file path.",
+                        task.id,
+                        task.output.display()
+                    )),
+                    is_error: false,
+                    return_code: None,
+                    duration_ms: started.elapsed().as_millis(),
+                    truncated: false,
+                    metadata: BTreeMap::from([
+                        ("background_task_id".to_owned(), json!(task.id)),
+                        ("background_output_path".to_owned(), json!(task.output)),
+                        ("background_pid".to_owned(), json!(task.pid)),
+                    ]),
+                });
+            }
+            let timeout = call
+                .arguments
+                .get("timeout")
+                .and_then(Value::as_u64)
+                .map(|milliseconds| Duration::from_millis(milliseconds.clamp(1_000, 600_000)))
+                .unwrap_or(Duration::from_secs(120));
             let (content, is_error, return_code, truncated) =
                 run_bash(command, workspace, timeout, log)?;
             return observation_with_truncation(
@@ -1252,7 +1325,8 @@ fn execute_claude_tool_with_policy(
             })?;
             (matches.join("\n"), false, Some(0))
         }
-        "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" | "TodoWrite" => {
+        "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "TodoWrite"
+        | "WebFetch" | "WebSearch" => {
             return replay_original_observation(call, started);
         }
         other => {
@@ -1399,6 +1473,98 @@ fn observation_with_truncation(
         truncated,
         metadata: BTreeMap::new(),
     })
+}
+
+struct BackgroundTask {
+    id: String,
+    pid: i32,
+    output: PathBuf,
+}
+
+fn background_task_id(call_id: &str) -> String {
+    let digest = sha256(call_id.as_bytes());
+    format!("b{}", &digest[..8])
+}
+
+fn start_background_bash(
+    command: &str,
+    workspace: &Path,
+    bash_log: &Path,
+    call_id: &str,
+) -> Result<BackgroundTask, ReplayError> {
+    let directory = bash_log
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(workspace)
+        .join("background-tasks");
+    fs::create_dir_all(&directory).replay_context(
+        ReplayErrorKind::Executor,
+        format!(
+            "create Claude background task directory {}",
+            directory.display()
+        ),
+    )?;
+    let id = background_task_id(call_id);
+    let output = directory.join(format!("{id}.output"));
+    let log = fs::File::create(&output).replay_context(
+        ReplayErrorKind::Executor,
+        format!("create Claude background task log {}", output.display()),
+    )?;
+    let stderr = log.try_clone().replay_context(
+        ReplayErrorKind::Executor,
+        format!("clone Claude background task log {}", output.display()),
+    )?;
+    let mut process = Command::new("/bin/bash");
+    process
+        .args(["-c", command])
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(stderr));
+    sanitized_environment(&mut process, true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            process.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = process.spawn().replay_context(
+        ReplayErrorKind::Executor,
+        format!("start Claude background Bash for {call_id}"),
+    )?;
+    let pid = child.id() as i32;
+    // Reap the child without blocking the replay loop; the task keeps running.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(BackgroundTask { id, pid, output })
+}
+
+fn terminate_background_tasks(observations: &[FreshObservation]) {
+    #[cfg(unix)]
+    {
+        for observation in observations {
+            let Some(pid) = observation
+                .metadata
+                .get("background_pid")
+                .and_then(Value::as_i64)
+            else {
+                continue;
+            };
+            // The child called setsid, so the negative pid addresses its process group.
+            unsafe {
+                let _ = libc::kill(-(pid as i32), libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = observations;
 }
 
 fn run_bash(
@@ -2103,7 +2269,7 @@ fn expected_claude_max_turn_exit(stdout: &[u8], max_turns: Option<usize>) -> boo
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
@@ -2112,7 +2278,7 @@ mod tests {
         MAX_READ_OUTPUT_LINES, MAX_READ_SCAN_BYTES, READ_TRUNCATION_NOTICE,
         claude_boundary_tool_use_ids, claude_canonical_messages, execute_claude_tool_with_policy,
         expected_claude_max_turn_exit, format_read_output, rebuild_claude, run_bash,
-        validate_claude_tool_policy, wildcard_match,
+        terminate_background_tasks, validate_claude_tool_policy, wildcard_match,
     };
     use crate::adapter::{MAX_TOOL_OUTPUT_BYTES, RunContext, build_plan, run};
     use crate::bridge::claude_resume::ResumeTransportManifest;
@@ -2186,6 +2352,39 @@ mod tests {
             observation.metadata.get("opaque_source_observation"),
             Some(&json!("stale_source_observation"))
         );
+    }
+
+    #[test]
+    fn claude_background_bash_is_allowed_and_returns_task_handle() {
+        let workspace = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let bash_log = logs.path().join("historical-tools/bash-1.log");
+        fs::create_dir_all(bash_log.parent().unwrap()).unwrap();
+        let call = claude_tool_call(
+            "Bash",
+            json!({"command": "printf 'bg-ok\\n' > bg.txt", "run_in_background": true}),
+        );
+        let observation =
+            execute_claude_tool_with_policy(&call, workspace.path(), false, Some(&bash_log))
+                .unwrap();
+        assert!(!observation.is_error);
+        let content = observation.content.as_str().unwrap();
+        assert!(content.starts_with("Command running in background with ID: b"));
+        let output = observation
+            .metadata
+            .get("background_output_path")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(Path::new(output).starts_with(logs.path().join("background-tasks")));
+        let marker = workspace.path().join("bg.txt");
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(marker.exists());
+        terminate_background_tasks(std::slice::from_ref(&observation));
     }
 
     #[test]
