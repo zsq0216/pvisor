@@ -36,6 +36,9 @@ const STALE_CLAUDE_TOOLS: &[&str] = &[
     "TaskStop",
     "TaskUpdate",
     "TodoWrite",
+    "ReportFindings",
+    "SendMessage",
+    "Skill",
 ];
 const MAX_READ_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_READ_OUTPUT_LINES: usize = 2_000;
@@ -138,9 +141,10 @@ fn claude_canonical_messages(canonical: &str) -> Result<Vec<Value>, ReplayError>
     let mut index = 0;
     while index < turns.len() {
         let turn = &turns[index];
-        let batch = turn.batch.as_ref().ok_or_else(|| {
-            ReplayError::trajectory("text-only Claude turn precedes the canonical replay boundary")
-        })?;
+        let Some(batch) = turn.batch.as_ref() else {
+            index += 1;
+            continue;
+        };
         let message_id = batch
             .native
             .get("message_id")
@@ -315,6 +319,11 @@ fn build_claude_plan(request: &PlaybackRequest) -> Result<ReplayPlan, ReplayErro
             )));
         }
         events.push(value);
+    }
+    // A standalone subagent transcript has no root in the CLI's main-session
+    // index. Promote only a complete, single-agent chain in the working copy.
+    if std::env::var("PVISOR_CLAUDE_ALLOW_SIDECHAIN").as_deref() == Ok("1") {
+        promote_standalone_chain(&mut events);
     }
     let versions: BTreeSet<_> = events
         .iter()
@@ -780,11 +789,39 @@ fn main_event(event: &Value) -> bool {
         && event.get("uuid").and_then(Value::as_str).is_some()
 }
 
+fn promote_standalone_chain(events: &mut [Value]) {
+    let Some(root) = events.first() else { return };
+    let Some(agent) = root["agentId"].as_str() else { return };
+    if agent.is_empty() || root["type"] != "user" || !root["parentUuid"].is_null()
+        || !events.iter().all(|e| e["isSidechain"] == true && e["agentId"] == agent)
+    {
+        return;
+    }
+    for event in events {
+        event["isSidechain"] = json!(false);
+        event.as_object_mut().unwrap().remove("agentId");
+    }
+}
+
+fn remaining_budget(started: Instant, budget: Duration) -> Result<Duration, ReplayError> {
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(ReplayError::continuation("Claude replay wall time budget exhausted"));
+    }
+    Ok(remaining)
+}
+
 fn run_claude(
     plan: &ReplayPlan,
     context: &RunContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
+    let started = Instant::now();
+    let budget = match std::env::var("PVISOR_CLAUDE_BUDGET_SEC") {
+        Ok(raw) => Duration::from_secs(raw.parse::<u64>().ok().filter(|s| *s > 0 && *s <= 86400)
+            .ok_or_else(|| ReplayError::trajectory("invalid PVISOR_CLAUDE_BUDGET_SEC"))?),
+        Err(_) => Duration::from_secs(86400),
+    };
     let session_id = plan.native["session_id"]
         .as_str()
         .ok_or_else(|| ReplayError::trajectory("Claude plan lost its session ID"))?;
@@ -828,6 +865,7 @@ fn run_claude(
     }
     let mut replacements = BTreeMap::new();
     let mut observations = Vec::new();
+    let mut jobs = BackgroundJobs::default();
     let mut comparisons = Vec::new();
     let historical_logs = context.output_dir.join("logs/historical-tools");
     fs::create_dir_all(&historical_logs).replay_context(
@@ -846,11 +884,14 @@ fn run_claude(
                 ],
             )?;
             let bash_log = historical_logs.join(format!("bash-{}.log", call.ordinal));
-            let fresh = execute_claude_tool_with_policy(
+            let fresh = execute_budgeted_tool(
                 call,
                 &context.request.workspace,
                 context.request.allow_stale_observations,
                 Some(&bash_log),
+                &mut jobs,
+                remaining_budget(started, budget)?,
+                std::env::var("PVISOR_RECORDED_EXTERNAL_OBSERVATIONS").as_deref() == Ok("1"),
             )?;
             replacements.insert(call.call_id.clone(), fresh.clone());
             comparisons.push(json!({
@@ -920,7 +961,7 @@ fn run_claude(
         [("sha256".into(), json!(sha256(canonical.as_bytes())))],
     )?;
     if context.request.mode == ReplayMode::ReplayOnly {
-        terminate_background_tasks(&observations);
+
         return Ok(ReplayOutcome {
             status: "replayed".into(),
             reconstructed_path: Some(reconstructed),
@@ -1011,7 +1052,7 @@ fn run_claude(
         idle_timeout: None,
         step_finish_limit: None,
         stdout_redirect: None,
-        timeout: Duration::from_secs(24 * 60 * 60),
+        timeout: remaining_budget(started, budget)?,
         termination_grace: Duration::from_secs(2),
         pipe_grace: Duration::from_millis(250),
         retained_bytes: MAX_TOOL_OUTPUT_BYTES / 2,
@@ -1030,7 +1071,8 @@ fn run_claude(
         }
         Some(ReplayError::classify_continuation(
             format!(
-                "Claude continuation exited {}; see {}",
+                "Claude continuation {} {}; see {}",
+                if output.timed_out { "timed out" } else { "exited" },
                 output.status,
                 log.display()
             ),
@@ -1106,6 +1148,9 @@ fn validate_claude_tool_policy(
             ),
         )
     };
+    if allow_stale_observations && recorded_invalid_tool(call) {
+        return Ok(());
+    }
     if call.name == "Find"
         || (!FRESH_CLAUDE_TOOLS.contains(&call.name.as_str())
             && !STALE_CLAUDE_TOOLS.contains(&call.name.as_str()))
@@ -1123,16 +1168,73 @@ fn validate_claude_tool_policy(
     Ok(())
 }
 
+fn recorded_invalid_tool(call: &ToolCall) -> bool {
+    call.original_is_error && call.name.chars().any(char::is_whitespace)
+        && call.original_observation.as_str().is_some_and(|s| s.starts_with("<tool_use_error>Error: No such tool available"))
+}
+
+// Never touch a host path for a recorded external observation. A memory
+// write is a transcript-only event, not proof of a restored file.
+fn recorded_external(call: &ToolCall, workspace: &Path) -> bool {
+    let Some(raw) = call.arguments.get("file_path").or_else(|| call.arguments.get("path"))
+        .and_then(Value::as_str) else { return false };
+    let path = Path::new(raw);
+    if !path.is_absolute() || path.starts_with(workspace)
+        || path.components().any(|c| c == std::path::Component::ParentDir) {
+        return false;
+    }
+    match call.name.as_str() {
+        "Read" | "Grep" | "Glob" => true,
+        "Write" => {
+            let Ok(relative) = path.strip_prefix("/root/.claude/projects") else { return false };
+            let parts: Vec<_> = relative.iter().collect();
+            parts.len() == 3 && parts[1] == "memory"
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 fn execute_claude_tool_with_policy(
     call: &ToolCall,
     workspace: &Path,
     allow_stale_observations: bool,
     bash_log: Option<&Path>,
 ) -> Result<FreshObservation, ReplayError> {
+    execute_budgeted_tool(
+        call, workspace, allow_stale_observations, bash_log,
+        &mut BackgroundJobs::default(), Duration::from_secs(600), false,
+    )
+}
+
+fn execute_budgeted_tool(
+    call: &ToolCall, workspace: &Path, allow_stale_observations: bool,
+    bash_log: Option<&Path>, jobs: &mut BackgroundJobs, remaining: Duration, recorded: bool,
+) -> Result<FreshObservation, ReplayError> {
     validate_claude_tool_policy(call, allow_stale_observations)?;
     let started = Instant::now();
+    if allow_stale_observations && (recorded_invalid_tool(call)
+        || (recorded && recorded_external(call, workspace))) {
+        return replay_original_observation(call, started);
+    }
     if call.original_is_error && claude_arguments_are_invalid(call) {
         return replay_original_observation(call, started);
+    }
+    // A rejected path must never be opened. Only replay recorded errors
+    // for read-only operations when stale observations are explicitly allowed.
+    if call.original_is_error && allow_stale_observations {
+        let rejected = match call.name.as_str() {
+            "Read" => tool_path(&call.arguments, workspace, true).is_err(),
+            "Grep" | "Glob" => call
+                .arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| confined_path(workspace, Path::new(path), false).is_err()),
+            _ => false,
+        };
+        if rejected {
+            return replay_original_observation(call, started);
+        }
     }
     let (content, is_error, return_code) = match call.name.as_str() {
         "Agent" => {
@@ -1159,7 +1261,7 @@ fn execute_claude_tool_with_policy(
                 .and_then(Value::as_bool)
                 == Some(true)
             {
-                let task = start_background_bash(command, workspace, log, &call.call_id)?;
+                let task = start_background_bash(command, workspace, log, &call.call_id, jobs)?;
                 return Ok(FreshObservation {
                     call_id: call.call_id.clone(),
                     content: Value::String(format!(
@@ -1185,7 +1287,7 @@ fn execute_claude_tool_with_policy(
                 .map(|milliseconds| Duration::from_millis(milliseconds.clamp(1_000, 600_000)))
                 .unwrap_or(Duration::from_secs(120));
             let (content, is_error, return_code, truncated) =
-                run_bash(command, workspace, timeout, log)?;
+                run_bash(command, workspace, timeout.min(remaining), log)?;
             return observation_with_truncation(
                 call,
                 content,
@@ -1326,7 +1428,7 @@ fn execute_claude_tool_with_policy(
             (matches.join("\n"), false, Some(0))
         }
         "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "TodoWrite"
-        | "WebFetch" | "WebSearch" => {
+        | "ReportFindings" | "SendMessage" | "Skill" | "WebFetch" | "WebSearch" => {
             return replay_original_observation(call, started);
         }
         other => {
@@ -1403,7 +1505,7 @@ fn claude_arguments_are_invalid(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "Agent" => !(string("description") && string("prompt") && string("subagent_type")),
         "TaskOutput" => !string("task_id"),
-        "Bash" => !string("command"),
+        "Bash" => !string("command") || call.arguments["command"].as_str().is_some_and(|s| s.contains('\0')),
         "Read" | "Write" | "Edit" | "MultiEdit" => !(string("file_path") || string("path")),
         "Glob" => !string("pattern"),
         "Grep" => !(string("pattern") || string("search")),
@@ -1491,6 +1593,7 @@ fn start_background_bash(
     workspace: &Path,
     bash_log: &Path,
     call_id: &str,
+    jobs: &mut BackgroundJobs,
 ) -> Result<BackgroundTask, ReplayError> {
     let directory = bash_log
         .parent()
@@ -1534,37 +1637,42 @@ fn start_background_bash(
             });
         }
     }
-    let mut child = process.spawn().replay_context(
+    let child = process.spawn().replay_context(
         ReplayErrorKind::Executor,
         format!("start Claude background Bash for {call_id}"),
     )?;
     let pid = child.id() as i32;
-    // Reap the child without blocking the replay loop; the task keeps running.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    jobs.0.push(child);
     Ok(BackgroundTask { id, pid, output })
 }
 
-fn terminate_background_tasks(observations: &[FreshObservation]) {
-    #[cfg(unix)]
-    {
-        for observation in observations {
-            let Some(pid) = observation
-                .metadata
-                .get("background_pid")
-                .and_then(Value::as_i64)
-            else {
-                continue;
-            };
-            // The child called setsid, so the negative pid addresses its process group.
-            unsafe {
-                let _ = libc::kill(-(pid as i32), libc::SIGTERM);
+// Retain the leader until cleanup so its process group ID cannot be reused.
+// Drop runs on successful continuation, timeout and error returns alike.
+#[derive(Default)]
+struct BackgroundJobs(Vec<std::process::Child>);
+
+impl Drop for BackgroundJobs {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            for signal in [libc::SIGTERM, libc::SIGKILL] {
+                for child in &self.0 {
+                    // Each child starts its own session before exec.
+                    unsafe { libc::kill(-(child.id() as i32), signal); }
+                }
+                if signal == libc::SIGTERM {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
             }
         }
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
-    #[cfg(not(unix))]
-    let _ = observations;
 }
 
 fn run_bash(
@@ -2278,7 +2386,7 @@ mod tests {
         MAX_READ_OUTPUT_LINES, MAX_READ_SCAN_BYTES, READ_TRUNCATION_NOTICE,
         claude_boundary_tool_use_ids, claude_canonical_messages, execute_claude_tool_with_policy,
         expected_claude_max_turn_exit, format_read_output, rebuild_claude, run_bash,
-        terminate_background_tasks, validate_claude_tool_policy, wildcard_match,
+        BackgroundJobs, validate_claude_tool_policy, wildcard_match,
     };
     use crate::adapter::{MAX_TOOL_OUTPUT_BYTES, RunContext, build_plan, run};
     use crate::bridge::claude_resume::ResumeTransportManifest;
@@ -2364,9 +2472,11 @@ mod tests {
             "Bash",
             json!({"command": "printf 'bg-ok\\n' > bg.txt", "run_in_background": true}),
         );
-        let observation =
-            execute_claude_tool_with_policy(&call, workspace.path(), false, Some(&bash_log))
-                .unwrap();
+        let mut jobs = BackgroundJobs::default();
+        let observation = super::execute_budgeted_tool(
+            &call, workspace.path(), false, Some(&bash_log),
+            &mut jobs, Duration::from_secs(2), false,
+        ).unwrap();
         assert!(!observation.is_error);
         let content = observation.content.as_str().unwrap();
         assert!(content.starts_with("Command running in background with ID: b"));
@@ -2384,7 +2494,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(marker.exists());
-        terminate_background_tasks(std::slice::from_ref(&observation));
+        drop(jobs);
     }
 
     #[test]
@@ -2562,6 +2672,90 @@ mod tests {
         assert_eq!(outcome.status, "prepared");
         assert!(outcome.observations.is_empty());
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn background_cleanup_stops_delayed_writes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("historical-tools/bash-1.log");
+        let mut jobs = BackgroundJobs::default();
+        super::start_background_bash(
+            "trap '' TERM; touch started; sleep 0.6; touch late",
+            workspace.path(), &log, "controlled-test", &mut jobs,
+        ).unwrap();
+        for _ in 0..100 {
+            if workspace.path().join("started").exists() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(workspace.path().join("started").exists());
+        drop(jobs);
+        std::thread::sleep(Duration::from_millis(650));
+        assert!(!workspace.path().join("late").exists());
+    }
+
+    #[test]
+    fn offline_policy_guards() {
+        let ws = Path::new("/workspace");
+        for (tool, path) in [("Read", "/tmp/x"), ("Grep", "/app"),
+            ("Write", "/root/.claude/projects/-workspace/memory/m.md")] {
+            let call = claude_tool_call(tool, json!({"path":path}));
+            let obs = super::execute_budgeted_tool(&call, ws, true, None, &mut BackgroundJobs::default(), Duration::from_secs(2), true).unwrap();
+            assert!(obs.metadata.contains_key("opaque_source_observation"));
+            assert_eq!(obs.content, call.original_observation);
+        }
+        for path in ["/tmp/x", "/workspace/x", "/root/.claude/projects/x/memory/../x"] {
+            assert!(!super::recorded_external(&claude_tool_call("Write",json!({"path":path})),ws));
+        }
+        let mut bad = claude_tool_call("Bash",json!({"command":"bad\0name"}));
+        bad.original_is_error = true;
+        assert!(validate_claude_tool_policy(&bad, false).is_err());
+        assert!(execute_claude_tool_with_policy(&bad,ws,true,None).unwrap().is_error);
+        bad.name = "invalid tool".into();
+        bad.original_observation = json!("<tool_use_error>Error: No such tool available");
+        assert!(validate_claude_tool_policy(&bad,false).is_err());
+        assert!(execute_claude_tool_with_policy(&bad,ws,true,None).unwrap().is_error);
+        let mut chain = vec![json!({"type":"user","agentId":"x","isSidechain":true})];
+        let mut mixed = chain.clone();
+        mixed.push(json!({"type":"assistant","isSidechain":false}));
+        super::promote_standalone_chain(&mut mixed);
+        assert_eq!(mixed[0]["isSidechain"],true);
+        super::promote_standalone_chain(&mut chain);
+        assert_eq!(chain[0]["isSidechain"],false);
+        assert!(super::remaining_budget(std::time::Instant::now(), Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn rejected_read_only_reuses_recorded_errors_with_stale_opt_in() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let mut call = claude_tool_call("Read", json!({"file_path": outside.path()}));
+        call.original_observation = json!("File does not exist.");
+        call.original_is_error = false;
+        assert!(execute_claude_tool_with_policy(&call, workspace.path(), true, None).is_err());
+        call.original_is_error = true;
+        assert!(execute_claude_tool_with_policy(&call, workspace.path(), false, None).is_err());
+        let stale = execute_claude_tool_with_policy(&call, workspace.path(), true, None).unwrap();
+        assert!(stale.is_error);
+        assert_eq!(stale.content, call.original_observation);
+        assert_eq!(
+            stale.metadata.get("degradation_reason"),
+            Some(&json!("stale_source_observation"))
+        );
+    }
+
+    #[test]
+    fn missing_search_path_only_reuses_an_opted_in_recorded_error() {
+        let workspace = tempfile::tempdir().unwrap();
+        for name in ["Grep", "Glob"] {
+            let mut call = claude_tool_call(name, json!({"pattern":"x", "path":"missing/file"}));
+            call.original_is_error = true;
+            call.original_observation = json!("Path does not exist.");
+            assert!(execute_claude_tool_with_policy(&call, workspace.path(), false, None).is_err());
+            let stale = execute_claude_tool_with_policy(&call, workspace.path(), true, None).unwrap();
+            assert!(stale.is_error);
+            assert_eq!(stale.content, call.original_observation);
+        }
     }
 
     #[test]

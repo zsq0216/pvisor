@@ -286,7 +286,7 @@ pub fn clean_resume_transport_envelope(
         "resume nonce is not preceded by the exact assistant closure"
     );
 
-    let (result_ids, clean_result_blocks) =
+    let (result_ids, mut clean_result_blocks) =
         boundary_result_and_closure(&messages[boundary_result_index])?;
     let assistant = &messages[boundary_assistant_index];
     ensure!(
@@ -298,10 +298,22 @@ pub fn clean_resume_transport_envelope(
         assistant_ids == manifest.boundary_tool_use_ids,
         "boundary assistant tool_use IDs do not match manifest"
     );
-    ensure!(
-        result_ids == manifest.boundary_tool_use_ids,
-        "boundary tool_result IDs do not match manifest"
-    );
+    if result_ids != assistant_ids {
+        // Concurrent tools can finish out of order. Move the entire result
+        // with its ID, never relabel an observation by its arrival position.
+        ensure!(
+            result_ids.len() == assistant_ids.len()
+                && assistant_ids.iter().all(|id| result_ids.contains(id)),
+            "boundary tool_result IDs do not match manifest"
+        );
+        clean_result_blocks = assistant_ids
+            .iter()
+            .map(|id| {
+                let index = result_ids.iter().position(|v| v == id).expect("checked IDs");
+                clean_result_blocks[index].clone()
+            })
+            .collect();
+    }
     let observation_hashes = clean_result_blocks
         .iter()
         .map(canonical_observation_sha256)
@@ -766,6 +778,18 @@ mod tests {
         );
         assert_eq!(cleaned.payload["messages"].as_array().unwrap().len(), 5);
         assert!(!cleaned.validation.first_request_boundary_ok);
+    }
+
+    #[test]
+    fn parallel_results_follow_call_ids_without_relabeling() {
+        let (manifest, mut payload) = manifest_and_payload();
+        payload["messages"][2]["content"].as_array_mut().unwrap().swap(0, 1);
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1).unwrap();
+        assert_eq!(cleaned.payload["messages"], Value::Array(canonical_messages()));
+        payload["messages"][2]["content"][0]["content"] = json!("wrong");
+        assert!(clean_resume_transport_envelope(&payload, &manifest, 1).is_err());
+        payload["messages"][2]["content"][0]["tool_use_id"] = json!("unknown");
+        assert!(clean_resume_transport_envelope(&payload, &manifest, 1).is_err());
     }
 
     #[test]
